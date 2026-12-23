@@ -95,6 +95,12 @@ def _mortality_array(mortality: float | NDArray[np.floating[Any]], n: int) -> Fl
     return mu.astype(float, copy=False)
 
 
+def _entry_survival(mortality: float, dt: float) -> float:
+    """Mean survival to the end of the step of people entering uniformly during it."""
+    exposure = mortality * dt
+    return float(-np.expm1(-exposure) / exposure) if exposure > 0.0 else 1.0
+
+
 def finite_volume_step(
     density: NDArray[np.floating[Any]] | list[float],
     grid: AgeGrid,
@@ -107,7 +113,8 @@ def finite_volume_step(
     ``density`` is a per-age density over cells. Reported masses are physical people
     counts, i.e. cell-density sums multiplied by ``grid.step``. Mortality is applied
     by exponential survival ``exp(-mu * dt)`` rather than by clipping an explicit Euler
-    hazard step.
+    hazard step. Entrants arrive uniformly over the step and are exposed to the first
+    cell's hazard from entry.
     """
     arr = _as_density(density, grid)
     if not np.isfinite(dt) or dt <= 0 or dt > grid.step:
@@ -117,9 +124,10 @@ def finite_volume_step(
     cfl = dt / grid.step
     mu = _mortality_array(mortality, grid.n_cells)
     survived = arr * np.exp(-mu * dt)
-    deaths = float(np.sum((arr - survived) * grid.step))
+    entrants = inflow * _entry_survival(float(mu[0]), dt)
+    deaths = float(np.sum((arr - survived) * grid.step) + dt * (inflow - entrants))
     nxt = np.empty_like(arr)
-    nxt[0] = (1.0 - cfl) * survived[0] + cfl * inflow
+    nxt[0] = (1.0 - cfl) * survived[0] + cfl * entrants
     if grid.n_cells > 1:
         nxt[1:] = (1.0 - cfl) * survived[1:] + cfl * survived[:-1]
     outflow = float(dt * survived[-1])
@@ -153,7 +161,7 @@ def constant_hazard_characteristics(
     if abs(cfl - 1.0) > 1e-12:
         raise ValueError("characteristics oracle currently supports exact cell shift dt == da")
     out = np.empty_like(arr, dtype=float)
-    out[0] = inflow
+    out[0] = inflow * _entry_survival(mortality, dt)
     if arr.size > 1:
         out[1:] = arr[:-1] * np.exp(-mortality * dt)
     return out
@@ -164,12 +172,22 @@ def _cell_averages_from_nodes(nodes_values: FloatArray) -> FloatArray:
 
 
 def _nodes_from_cell_averages(cell_values: FloatArray) -> FloatArray:
-    nodes = np.empty(cell_values.size + 1, dtype=float)
-    nodes[0] = cell_values[0]
-    nodes[-1] = cell_values[-1]
-    if cell_values.size > 1:
-        nodes[1:-1] = 0.5 * (cell_values[:-1] + cell_values[1:])
-    return nodes
+    """Smoothest P1 nodal values whose cell averages are exactly ``cell_values``.
+
+    Averaging nodes has one null direction, the alternating vector; it is fixed by
+    minimizing squared second differences. Inverting the averages, instead of averaging
+    neighbouring cells again, keeps chained steps free of an ``h^2 / (4 dt)`` diffusion.
+    """
+    if cell_values.size == 1:
+        return np.repeat(cell_values, 2).astype(float)
+    alternating = np.where(np.arange(cell_values.size + 1) % 2 == 0, 1.0, -1.0)
+    nodes = alternating * np.concatenate(
+        ([0.0], np.cumsum(2.0 * alternating[1:] * cell_values, dtype=float))
+    )
+    curvature = np.diff(nodes, 2)
+    null_curvature = np.diff(alternating, 2)
+    shift = (null_curvature @ curvature) / (null_curvature @ null_curvature)
+    return np.asarray(nodes - shift * alternating, dtype=float)
 
 
 def _fem_mass_report(
