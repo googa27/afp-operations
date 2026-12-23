@@ -24,7 +24,10 @@ and leave through the maximum-age outflow boundary. The finite-volume update is
 locally conservative and reports births, deaths, outflow, and residual in physical
 mass units: cell densities are per-age, so total mass is `sum(density) * grid.step`.
 Mortality is applied by exact exponential survival splitting `exp(-mu dt)`; no large
-hazard is silently clipped. There is no artificial age diffusion.
+hazard is silently clipped. Entrants arrive uniformly over a step and are exposed from
+entry, so their mean survival is `(1 - exp(-mu dt)) / (mu dt)`; their deaths are booked.
+At `dt = da` the update is an exact cell shift. For `dt < da` first-order upwinding
+adds the numerical age diffusion `(da - dt) / 2`.
 
 ## FEM adapter
 
@@ -40,7 +43,9 @@ with an essential inflow value at age 0 and natural outflow at the maximum age.
 Element assembly and nonzero Dirichlet elimination use scikit-fem's `asm`,
 `condense`, and `solve` APIs ([official reference](https://scikit-fem.readthedocs.io/en/stable/api.html#skfem.utils.condense)).
 The returned density is the solved P1 cell-average projection itself; it is not a
-characteristics oracle substitution. SUPG is numerical stabilization, not a demographic
+characteristics oracle substitution. Input cell averages are mapped to the smoothest P1
+profile with exactly those averages, so chained steps add no smoothing of their own.
+Discontinuous profiles can undershoot. SUPG is numerical stabilization, not a demographic
 process. Outputs are not clipped, and the mass-balance residual is the reported physical
 balance residual rather than a fabricated zero.
 

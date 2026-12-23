@@ -16,13 +16,14 @@ def test_finite_volume_mass_balance_and_boundary_outflow() -> None:
     density = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
     next_density, report = finite_volume_step(density, grid, dt=1.0, mortality=0.1, inflow=7.0)
     survival = np.exp(-0.1)
+    entrants = 7.0 * (1.0 - survival) / 0.1
     assert np.all(next_density >= 0.0)
     assert np.allclose(
-        next_density, [7.0, 10.0 * survival, 20.0 * survival, 30.0 * survival, 40.0 * survival]
+        next_density, [entrants, 10.0 * survival, 20.0 * survival, 30.0 * survival, 40.0 * survival]
     )
     assert report.outflow == pytest.approx(50.0 * survival)
     assert report.births == 7.0
-    assert report.deaths == pytest.approx(np.sum(density * (1.0 - survival)))
+    assert report.deaths == pytest.approx(np.sum(density * (1.0 - survival)) + 7.0 - entrants)
     assert report.residual == pytest.approx(0.0)
     with pytest.raises(ValueError):
         finite_volume_step(np.array([1.0, np.inf]), AgeGrid(0, 2, 1), dt=1.0, mortality=0.0)
@@ -33,7 +34,10 @@ def test_finite_volume_mass_balance_and_boundary_outflow() -> None:
 def test_constant_hazard_characteristics_oracle() -> None:
     density = np.array([10.0, 20.0, 30.0, 40.0])
     oracle = constant_hazard_characteristics(density, dt=1.0, da=1.0, mortality=0.2, inflow=5.0)
-    assert np.allclose(oracle, [5.0, 10.0 * np.exp(-0.2), 20.0 * np.exp(-0.2), 30.0 * np.exp(-0.2)])
+    entrants = 5.0 * (1.0 - np.exp(-0.2)) / 0.2
+    assert np.allclose(
+        oracle, [entrants, 10.0 * np.exp(-0.2), 20.0 * np.exp(-0.2), 30.0 * np.exp(-0.2)]
+    )
     with pytest.raises(ValueError):
         constant_hazard_characteristics(density, dt=-1.0, da=1.0, mortality=0.0)
 
@@ -67,9 +71,10 @@ def test_finite_volume_non_unit_age_cells_physical_mass_and_exponential_survival
     density = np.array([4.0, 6.0, 8.0, 10.0])
     next_density, report = finite_volume_step(density, grid, dt=0.25, mortality=3.0, inflow=2.0)
     survived = density * np.exp(-3.0 * 0.25)
+    entrants = 2.0 * (1.0 - np.exp(-0.75)) / 0.75
     expected = np.array(
         [
-            0.5 * survived[0] + 0.5 * 2.0,
+            0.5 * survived[0] + 0.5 * entrants,
             0.5 * survived[1] + 0.5 * survived[0],
             0.5 * survived[2] + 0.5 * survived[1],
             0.5 * survived[3] + 0.5 * survived[2],
@@ -79,7 +84,9 @@ def test_finite_volume_non_unit_age_cells_physical_mass_and_exponential_survival
     assert report.initial_mass == pytest.approx(np.sum(density) * grid.step)
     assert report.final_mass == pytest.approx(np.sum(next_density) * grid.step)
     assert report.births == pytest.approx(0.25 * 2.0)
-    assert report.deaths == pytest.approx(np.sum((density - survived) * grid.step))
+    assert report.deaths == pytest.approx(
+        np.sum((density - survived) * grid.step) + 0.25 * (2.0 - entrants)
+    )
     assert report.outflow == pytest.approx(0.25 * survived[-1])
     assert report.residual == pytest.approx(0.0)
 
@@ -133,3 +140,40 @@ def test_fem_converges_over_fixed_time_with_time_dependent_inflow() -> None:
     assert errors[2] < 0.65 * errors[1]
     assert residuals[1] < 0.4 * residuals[0]
     assert residuals[2] < 0.4 * residuals[1]
+
+
+@pytest.mark.parametrize("mortality", [0.0, 0.05, 1.0])
+def test_entrants_are_exposed_to_mortality_from_entry(mortality: float) -> None:
+    grid = AgeGrid(0.0, 3.0, 1.0)
+    # Independent value: midpoint quadrature of the steady profile 100 exp(-mu a) on [0, 1].
+    ages = (np.arange(100_000) + 0.5) / 100_000
+    survivors = float(np.mean(100.0 * np.exp(-mortality * ages)))
+    oracle = constant_hazard_characteristics(np.zeros(3), 1.0, 1.0, mortality, inflow=100.0)
+    fv, report = finite_volume_step(np.zeros(3), grid, 1.0, mortality, inflow=100.0)
+    assert oracle[0] == pytest.approx(survivors, rel=1e-9)
+    assert fv[0] == pytest.approx(survivors, rel=1e-9)
+    assert report.births == 100.0
+    assert report.deaths == pytest.approx(100.0 - survivors, abs=1e-6)
+    assert report.residual == pytest.approx(0.0, abs=1e-12)
+
+
+def test_fem_error_does_not_grow_when_only_the_time_step_is_refined() -> None:
+    grid = AgeGrid(0.0, 10.0, 0.5)
+
+    def exact(ages: np.ndarray, time: float) -> np.ndarray:
+        return 1.0 + 0.5 * np.sin(2.0 * np.pi * (ages - time) / 4.0)
+
+    errors = []
+    for steps in (2, 8, 32, 128):
+        density = exact(grid.cell_centers, 0.0)
+        for step in range(1, steps + 1):
+            inflow = float(exact(np.array(0.0), step / steps))
+            density = fem_transport_step(density, grid, 1.0 / steps, 0.0, inflow).density
+        errors.append(float(np.max(np.abs(density - exact(grid.cell_centers, 1.0)))))
+    assert errors == sorted(errors, reverse=True)
+    assert errors[-1] < 0.05  # a tenth of the wave amplitude
+
+
+def test_fem_single_cell_grid_uses_the_cell_value_at_both_nodes() -> None:
+    result = fem_transport_step([3.0], AgeGrid(0.0, 1.0, 1.0), 0.5, 0.0, inflow=3.0)
+    np.testing.assert_allclose(result.density, [3.0])
