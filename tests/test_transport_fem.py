@@ -51,7 +51,7 @@ def test_fem_adapter_matches_constant_hazard_characteristics_oracle() -> None:
     assert "no clipping" in fem.stabilization
     assert np.all(np.isfinite(fem.density))
     assert np.linalg.norm(fem.density - oracle, ord=np.inf) < 1.0
-    assert abs(fem.mass_report.residual) < 0.2
+    assert abs(fem.mass_report.residual) < 1e-12
 
 
 def test_convergence_to_characteristics_under_refinement() -> None:
@@ -126,20 +126,22 @@ def test_fem_converges_over_fixed_time_with_time_dependent_inflow() -> None:
         ages = grid.cell_centers
         density = 1.0 + 0.2 * np.sin(2.0 * np.pi * ages / 10.0)
         dt = 1.0 / elements
+        nodes = None
         max_residual = 0.0
         for step in range(elements):
             time = (step + 1) * dt
             inflow = (1.0 + 0.2 * np.sin(-2.0 * np.pi * time / 10.0)) * np.exp(-0.1 * time)
-            result = fem_transport_step(density, grid, dt, mortality=0.1, inflow=float(inflow))
-            density = result.density
+            result = fem_transport_step(
+                density, grid, dt, mortality=0.1, inflow=float(inflow), nodes=nodes
+            )
+            density, nodes = result.density, result.nodes
             max_residual = max(max_residual, abs(result.mass_report.residual))
         exact = (1.0 + 0.2 * np.sin(2.0 * np.pi * (ages - 1.0) / 10.0)) * np.exp(-0.1)
         errors.append(float(np.sqrt(np.mean((density - exact) ** 2))))
         residuals.append(max_residual)
     assert errors[1] < 0.65 * errors[0]
     assert errors[2] < 0.65 * errors[1]
-    assert residuals[1] < 0.4 * residuals[0]
-    assert residuals[2] < 0.4 * residuals[1]
+    assert max(residuals) < 1e-12
 
 
 @pytest.mark.parametrize("mortality", [0.0, 0.05, 1.0])
@@ -165,10 +167,11 @@ def test_fem_error_does_not_grow_when_only_the_time_step_is_refined() -> None:
 
     errors = []
     for steps in (2, 8, 32, 128):
-        density = exact(grid.cell_centers, 0.0)
+        density, nodes = exact(grid.cell_centers, 0.0), None
         for step in range(1, steps + 1):
             inflow = float(exact(np.array(0.0), step / steps))
-            density = fem_transport_step(density, grid, 1.0 / steps, 0.0, inflow).density
+            result = fem_transport_step(density, grid, 1.0 / steps, 0.0, inflow, nodes)
+            density, nodes = result.density, result.nodes
         errors.append(float(np.max(np.abs(density - exact(grid.cell_centers, 1.0)))))
     assert errors == sorted(errors, reverse=True)
     assert errors[-1] < 0.05  # a tenth of the wave amplitude
@@ -177,3 +180,73 @@ def test_fem_error_does_not_grow_when_only_the_time_step_is_refined() -> None:
 def test_fem_single_cell_grid_uses_the_cell_value_at_both_nodes() -> None:
     result = fem_transport_step([3.0], AgeGrid(0.0, 1.0, 1.0), 0.5, 0.0, inflow=3.0)
     np.testing.assert_allclose(result.density, [3.0])
+
+
+COHORT_GRID = AgeGrid(0.0, 100.0, 1.0)
+
+
+def _single_cohort(age: float) -> np.ndarray:
+    return np.where(COHORT_GRID.cell_centers == age, 100.0, 0.0)
+
+
+@pytest.mark.parametrize("age", [0.5, 40.5, 99.5])
+def test_fem_step_keeps_a_single_cohort_local_and_conserves_its_mass(age: float) -> None:
+    result = fem_transport_step(_single_cohort(age), COHORT_GRID, 1.0, 0.02)
+    report = result.mass_report
+    assert report.initial_mass == pytest.approx(100.0, rel=1e-14)
+    assert report.residual == pytest.approx(0.0, abs=1e-12)
+    # Independent value: transport at unit speed moves the cohort one year.
+    far = np.abs(COHORT_GRID.cell_centers - age) > 20.0
+    assert np.max(np.abs(result.density[far])) < 1e-3
+    if age < 99.0:
+        assert report.final_mass == pytest.approx(100.0 * np.exp(-0.02), rel=5e-4)
+        assert report.outflow == pytest.approx(0.0, abs=1e-6)
+
+
+def test_fem_step_confines_a_jump_in_a_steady_profile() -> None:
+    ages = COHORT_GRID.cell_centers
+    steady = 100.0 * np.exp(-0.02 * ages)
+    jump = np.where(ages == 40.5, 1.3, 1.0)
+    result = fem_transport_step(steady * jump, COHORT_GRID, 1.0, 0.02, inflow=100.0)
+    far = np.abs(ages - 40.5) > 15.0
+    assert np.max(np.abs(result.density - steady)[far]) < 0.1
+    assert result.mass_report.outflow == pytest.approx(100.0 * np.exp(-2.0), rel=0.01)
+    assert result.mass_report.residual == pytest.approx(0.0, abs=1e-11)
+
+
+@pytest.mark.parametrize("steps_per_year", [1, 4, 12])
+def test_chained_fem_steps_carry_undershoots_and_follow_a_cohort(steps_per_year: int) -> None:
+    density, nodes = _single_cohort(40.5), None
+    lowest = 0.0
+    for _ in range(5 * steps_per_year):
+        result = fem_transport_step(density, COHORT_GRID, 1.0 / steps_per_year, 0.02, 0.0, nodes)
+        density, nodes = result.density, result.nodes
+        lowest = min(lowest, float(nodes.min()))
+        assert result.mass_report.residual == pytest.approx(0.0, abs=1e-12)
+    assert -12.5 <= lowest < 0.0  # the undershoot documented in THEORY.md
+    # Independent value: five years of ageing at constant hazard.
+    assert result.mass_report.final_mass == pytest.approx(100.0 * np.exp(-0.1), rel=2e-3)
+    mean_age = float(density @ COHORT_GRID.cell_centers / density.sum())
+    assert mean_age == pytest.approx(45.5, abs=0.1)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_chained_fem_steps_finish_on_poisson_counts(seed: int) -> None:
+    survival = np.exp(-np.exp((COHORT_GRID.cell_centers - 85.0) / 9.0))
+    density = np.random.default_rng(seed).poisson(1000.0 * survival).astype(float)
+    nodes = None
+    for _ in range(20):
+        result = fem_transport_step(density, COHORT_GRID, 0.25, 0.02, 1000.0, nodes)
+        density, nodes = result.density, result.nodes
+        assert result.mass_report.residual == pytest.approx(0.0, abs=1e-9)
+
+
+def test_fem_carried_nodes_must_match_the_density() -> None:
+    first = fem_transport_step(_single_cohort(40.5), COHORT_GRID, 0.25, 0.0)
+    assert first.density.min() < 0.0
+    with pytest.raises(ValueError, match="non-negative"):
+        fem_transport_step(first.density, COHORT_GRID, 0.25, 0.0)
+    with pytest.raises(ValueError, match="cell averages of nodes"):
+        fem_transport_step(_single_cohort(40.5), COHORT_GRID, 0.25, 0.0, nodes=first.nodes)
+    with pytest.raises(ValueError, match="finite with shape"):
+        fem_transport_step(first.density, COHORT_GRID, 0.25, 0.0, nodes=first.density)

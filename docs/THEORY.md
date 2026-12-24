@@ -35,19 +35,39 @@ The FEM route solves a one-dimensional scikit-fem P1 SUPG weak form for the same
 transport residual using backward Euler:
 
 ```text
-(u, v + tau v_a) + dt (u_a + mu u, v + tau v_a)
-  = (u_old, v + tau v_a)
+(u, v + tau v_a) + dt (u_a + mu u, v + tau v_a) + dt u(0) v(0)
+  = (u_old, v + tau v_a) + dt b v(0)
 ```
 
-with an essential inflow value at age 0 and natural outflow at the maximum age.
-Element assembly and nonzero Dirichlet elimination use scikit-fem's `asm`,
-`condense`, and `solve` APIs ([official reference](https://scikit-fem.readthedocs.io/en/stable/api.html#skfem.utils.condense)).
+with the inflow `b` imposed weakly at age 0 and natural outflow at the maximum age.
+Testing with `v = 1` gives births `dt b`, outflow `dt u(a_max)` and deaths
+`dt mu sum(u) h`, so the reported mass balance closes to round-off. An essential inflow
+value would remove that test function and lose part of any jump next to age 0.
+Assembly and solution use scikit-fem's `asm`, `FacetBasis`, and `solve` APIs
+([official reference](https://scikit-fem.readthedocs.io/en/stable/api.html)).
 The returned density is the solved P1 cell-average projection itself; it is not a
-characteristics oracle substitution. Input cell averages are mapped to the smoothest P1
-profile with exactly those averages, so chained steps add no smoothing of their own.
-Discontinuous profiles can undershoot. SUPG is numerical stabilization, not a demographic
-process. Outputs are not clipped, and the mass-balance residual is the reported physical
-balance residual rather than a fabricated zero.
+characteristics oracle substitution.
+
+The first step needs node values from cell averages. Neighbouring cells are averaged, and
+the remaining cell error is averaged in once more. This keeps the total mass, changes the
+averages of a smooth profile by `O(h^4)` away from the two ends, and spreads a jump over at
+most two cells on each side. Every result also holds the solved node values. Pass `density`
+and `nodes` together to the next step: chained steps then add no smoothing of their own.
+Chaining `density` alone repeats the start and smooths the profile at every step.
+
+The scheme is not positivity-preserving. For a jump of size `J`, the start undershoots by
+up to `0.125 J` at a node and `0.0625 J` in a cell average, and the solve keeps an
+undershoot of about that size near the jump, which decays as the jump is smoothed.
+A single age with density 100 on annual cells (`mu = 0.02`) has a lowest node of -7.0
+after one annual step and -12.0 after one monthly step; after 20 years the lowest cell is
+-0.007 with annual and -0.86 with monthly steps. The largest undershoot found is next to
+age 0 when the inflow jumps. With inflow 100 into an empty population on annual cells, the
+lowest node is -23 with monthly and -30 with daily steps, and the lowest cell average -9
+and -11; annual and half-yearly steps give none.
+
+Carried nodes may therefore be negative and are accepted; a negative `density` without
+`nodes` is rejected. SUPG is numerical stabilization, not a demographic process, and
+outputs are not clipped.
 
 ## Bayesian smoke
 
