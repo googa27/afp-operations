@@ -28,7 +28,9 @@ from afp_operations.transport import AgeGrid, finite_volume_step, fem_transport_
   (`sum(density) * grid.step`). Mortality uses exponential survival splitting.
 - `fem_transport_step`: genuine scikit-fem P1 SUPG implicit transport solve for
   one scalar age-density step. It reports the actual physical mass residual and
-  does not substitute a characteristics oracle or clip negative values.
+  does not substitute a characteristics oracle or clip negative values. To chain steps,
+  pass both `density` and `nodes` of the previous result; `density` alone is smoothed
+  again at each step and is rejected if it holds an undershoot.
 - `afp_operations.bayes.smoke_inference`: optional NumPyro small multigroup MCMC
   smoke when installed with `[bayes]`; country/year/group indexed hierarchical
   log-Poisson mortality with country partial pooling and a random-walk time effect.

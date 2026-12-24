@@ -61,7 +61,10 @@ class MassBalanceReport:
 
 @dataclass(frozen=True, slots=True)
 class FemResult:
+    """One solved FEM step; pass ``density`` and ``nodes`` to the next step together."""
+
     density: FloatArray
+    nodes: FloatArray
     mass_report: MassBalanceReport
     method: str
     stabilization: str
@@ -70,6 +73,7 @@ class FemResult:
     def model_dump_jsonable(self) -> dict[str, object]:
         return {
             "density": self.density.tolist(),
+            "nodes": self.nodes.tolist(),
             "mass_report": self.mass_report.model_dump_jsonable(),
             "method": self.method,
             "stabilization": self.stabilization,
@@ -171,23 +175,38 @@ def _cell_averages_from_nodes(nodes_values: FloatArray) -> FloatArray:
     return (0.5 * (nodes_values[:-1] + nodes_values[1:])).astype(float)
 
 
-def _nodes_from_cell_averages(cell_values: FloatArray) -> FloatArray:
-    """Smoothest P1 nodal values whose cell averages are exactly ``cell_values``.
+def _neighbour_average_nodes(cell_values: FloatArray) -> FloatArray:
+    interior = _cell_averages_from_nodes(cell_values)
+    return np.concatenate((cell_values[:1], interior, cell_values[-1:]))
 
-    Averaging nodes has one null direction, the alternating vector; it is fixed by
-    minimizing squared second differences. Inverting the averages, instead of averaging
-    neighbouring cells again, keeps chained steps free of an ``h^2 / (4 dt)`` diffusion.
+
+def _nodes_from_cell_averages(cell_values: FloatArray) -> FloatArray:
+    """Local P1 start values with the same total mass as ``cell_values``.
+
+    Neighbouring cells are averaged and the remaining cell error is averaged in once
+    more. A cell therefore only affects nodes at most two cells away. The cell averages
+    themselves are smoothed by O(h^4), or spread over two cells each side of a jump.
     """
-    if cell_values.size == 1:
-        return np.repeat(cell_values, 2).astype(float)
-    alternating = np.where(np.arange(cell_values.size + 1) % 2 == 0, 1.0, -1.0)
-    nodes = alternating * np.concatenate(
-        ([0.0], np.cumsum(2.0 * alternating[1:] * cell_values, dtype=float))
-    )
-    curvature = np.diff(nodes, 2)
-    null_curvature = np.diff(alternating, 2)
-    shift = (null_curvature @ curvature) / (null_curvature @ null_curvature)
-    return np.asarray(nodes - shift * alternating, dtype=float)
+    nodes = _neighbour_average_nodes(cell_values)
+    return nodes + _neighbour_average_nodes(cell_values - _cell_averages_from_nodes(nodes))
+
+
+def _carried_nodes(
+    nodes: NDArray[np.floating[Any]] | list[float],
+    density: NDArray[np.floating[Any]] | list[float],
+    grid: AgeGrid,
+) -> FloatArray:
+    """Validate a solved nodal vector; undershoots are part of the solution, so allowed."""
+    values = np.asarray(nodes, dtype=float)
+    if values.shape != (grid.n_cells + 1,) or not np.all(np.isfinite(values)):
+        raise ValueError(f"nodes must be finite with shape ({grid.n_cells + 1},)")
+    cells = np.asarray(density, dtype=float)
+    scale = float(np.max(np.abs(values)))
+    if cells.shape != (grid.n_cells,) or not np.allclose(
+        cells, _cell_averages_from_nodes(values), rtol=0.0, atol=1e-9 * scale
+    ):
+        raise ValueError("density must hold the cell averages of nodes")
+    return values
 
 
 def _fem_mass_report(
@@ -214,19 +233,30 @@ def fem_transport_step(
     dt: float,
     mortality: float,
     inflow: float = 0.0,
+    nodes: NDArray[np.floating[Any]] | list[float] | None = None,
 ) -> FemResult:
     """Solve one P1 SUPG implicit FEM step for age transport.
 
-    The solved weak form is backward Euler for ``n_t + n_a + mu n = 0`` with an
-    essential inflow value at age ``grid.start`` and natural outflow at ``grid.stop``:
+    The solved weak form is backward Euler for ``n_t + n_a + mu n = 0`` with a weakly
+    imposed inflow ``b`` at age ``a0 = grid.start`` and natural outflow at ``grid.stop``:
 
-    ``(u, v + tau v_a) + dt (u_a + mu u, v + tau v_a) = (u_old, v + tau v_a)``.
+    ``(u, v + tau v_a) + dt (u_a + mu u, v + tau v_a) + dt u(a0) v(a0)
+    = (u_old, v + tau v_a) + dt b v(a0)``.
 
+    Testing with ``v = 1`` gives the reported mass balance, so its residual is round-off.
     The implementation assembles the P1 matrices with scikit-fem and solves the
-    condensed linear system with SciPy. It returns the solved cell averages directly;
+    linear system with SciPy. It returns the solved cell averages directly;
     no characteristic oracle substitution and no positivity clipping are applied.
+
+    Without ``nodes`` the step starts from non-negative cell averages, which smooths the
+    profile a little. To chain steps, pass ``density`` and ``nodes`` of the previous
+    result: the solution then continues unsmoothed, small undershoots included.
     """
-    arr = _as_density(density, grid)
+    old_nodes = (
+        _nodes_from_cell_averages(_as_density(density, grid))
+        if nodes is None
+        else _carried_nodes(nodes, density, grid)
+    )
     if not all(np.isfinite([dt, mortality, inflow])) or dt <= 0 or dt > grid.step:
         raise ValueError("FEM step requires finite dt in (0, grid.step]")
     if mortality < 0 or inflow < 0:
@@ -236,9 +266,9 @@ def fem_transport_step(
             Basis,
             BilinearForm,
             ElementLineP1,
+            FacetBasis,
             MeshLine,
             asm,
-            condense,
             solve,
         )
         from skfem.helpers import grad  # type: ignore[import-untyped]
@@ -269,22 +299,25 @@ def fem_transport_step(
     btx = asm(test_streamline, basis)
     ctx = asm(advection, basis)
     ktx = asm(streamline_diffusion, basis)
-    lhs = mtx + tau * btx + dt * (ctx + tau * ktx + mortality * mtx + mortality * tau * btx)
+    inflow_facet = mesh.facets_satisfying(lambda x: x[0] == grid.start, boundaries_only=True)
+    inflow_mtx = asm(mass, FacetBasis(mesh, ElementLineP1(), facets=inflow_facet))
     rhs_operator = mtx + tau * btx
-    old_nodes = _nodes_from_cell_averages(arr)
-    rhs = np.asarray(rhs_operator @ old_nodes, dtype=float)
-
-    # Delegate nonzero Dirichlet elimination and expansion to scikit-fem.
-    boundary_values = np.zeros_like(old_nodes)
-    boundary_values[0] = inflow
-    inflow_dofs = basis.get_dofs(lambda x: x[0] == grid.start)
-    solved_nodes = np.asarray(
-        solve(*condense(lhs, rhs, x=boundary_values, D=inflow_dofs)), dtype=float
-    )
+    lhs = rhs_operator + dt * (ctx + tau * ktx + mortality * rhs_operator + inflow_mtx)
+    rhs = rhs_operator @ old_nodes + dt * inflow * (inflow_mtx @ np.ones_like(old_nodes))
+    solved_nodes = np.asarray(solve(lhs, rhs), dtype=float)
     solved_cells = _cell_averages_from_nodes(solved_nodes)
-    report = _fem_mass_report(arr, solved_cells, solved_nodes, grid, dt, mortality, inflow)
+    report = _fem_mass_report(
+        _cell_averages_from_nodes(old_nodes),
+        solved_cells,
+        solved_nodes,
+        grid,
+        dt,
+        mortality,
+        inflow,
+    )
     return FemResult(
         density=solved_cells,
+        nodes=solved_nodes,
         mass_report=report,
         method="scikit-fem P1 SUPG implicit transport solve",
         stabilization="SUPG tau=h/2 numerical stabilization; solved density returned with no clipping",
